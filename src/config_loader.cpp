@@ -289,9 +289,11 @@ struct SchemaIndex {
 }
 
 [[nodiscard]] ConfigResult<nlohmann::json> parse_json_string(std::string_view text,
-                                                             std::string_view source) {
+                                                             std::string_view source,
+                                                             bool ignore_comments = false) {
   try {
-    return nlohmann::json::parse(text.begin(), text.end());
+    return nlohmann::json::parse(text.begin(), text.end(), nullptr, /*allow_exceptions=*/true,
+                                 ignore_comments);
   } catch (const nlohmann::json::exception& ex) {
     return ws::unexpected_error(ConfigErrorCode::ParseError,
                                 std::string("Failed to parse JSON: ") + ex.what(),
@@ -417,6 +419,244 @@ struct SchemaIndex {
                                           ConfigErrorCode::ValidationFailed);
     if (!validated.has_value()) {
       return std::unexpected(std::move(validated.error()));
+    }
+  }
+
+  return {};
+}
+
+[[nodiscard]] std::string_view schema_type_name(const nlohmann::json& value) noexcept {
+  if (value.is_object()) {
+    return "object";
+  }
+  if (value.is_array()) {
+    return "array";
+  }
+  if (value.is_string()) {
+    return "string";
+  }
+  if (value.is_boolean()) {
+    return "boolean";
+  }
+  if (value.is_number_integer()) {
+    return "integer";
+  }
+  if (value.is_number()) {
+    return "number";
+  }
+  if (value.is_null()) {
+    return "null";
+  }
+  return "unknown";
+}
+
+[[nodiscard]] bool is_known_schema_type(std::string_view expected) noexcept {
+  return expected == "object" || expected == "array" || expected == "string" ||
+         expected == "boolean" || expected == "integer" || expected == "number" ||
+         expected == "null";
+}
+
+[[nodiscard]] bool schema_type_matches(std::string_view expected,
+                                       const nlohmann::json& value) noexcept {
+  if (expected == "object") {
+    return value.is_object();
+  }
+  if (expected == "array") {
+    return value.is_array();
+  }
+  if (expected == "string") {
+    return value.is_string();
+  }
+  if (expected == "boolean") {
+    return value.is_boolean();
+  }
+  if (expected == "integer") {
+    return value.is_number_integer();
+  }
+  if (expected == "number") {
+    return value.is_number();
+  }
+  if (expected == "null") {
+    return value.is_null();
+  }
+  return false;
+}
+
+[[nodiscard]] std::string join_field_path(const std::string& parent, std::string_view child) {
+  if (parent.empty()) {
+    return std::string(child);
+  }
+  std::string out;
+  out.reserve(parent.size() + 1 + child.size());
+  out.append(parent);
+  out.push_back('.');
+  out.append(child);
+  return out;
+}
+
+[[nodiscard]] ConfigResult<void> apply_schema_defaults(nlohmann::json& doc,
+                                                       const nlohmann::json& schema,
+                                                       const std::string& where) {
+  if (!doc.is_object() || !schema.is_object()) {
+    return {};
+  }
+  const auto props = schema.find("properties");
+  if (props == schema.end()) {
+    return {};
+  }
+  if (!props->is_object()) {
+    return ws::unexpected_error(ConfigErrorCode::InvalidSchema, "'properties' must be an object",
+                                where);
+  }
+
+  for (const auto& [name, sub] : props->items()) {
+    const std::string field = join_field_path(where, name);
+    if (!sub.is_object()) {
+      return ws::unexpected_error(ConfigErrorCode::InvalidSchema,
+                                  "schema node must be a JSON object", field);
+    }
+    if (!doc.contains(name)) {
+      if (const auto def = sub.find("default"); def != sub.end()) {
+        doc[name] = *def;
+      } else if (sub.contains("properties")) {
+        nlohmann::json probe = nlohmann::json::object();
+        auto probe_res = apply_schema_defaults(probe, sub, field);
+        if (!probe_res.has_value()) {
+          return probe_res;
+        }
+        if (!probe.empty()) {
+          doc[name] = std::move(probe);
+        }
+      }
+    } else if (doc[name].is_object()) {
+      auto sub_res = apply_schema_defaults(doc[name], sub, field);
+      if (!sub_res.has_value()) {
+        return sub_res;
+      }
+    }
+  }
+  return {};
+}
+
+[[nodiscard]] ConfigResult<void> validate_schema_node(nlohmann::json& doc,
+                                                      const nlohmann::json& schema,
+                                                      const std::string& where) {
+  if (!schema.is_object()) {
+    return ws::unexpected_error(ConfigErrorCode::InvalidSchema, "schema node must be a JSON object",
+                                where);
+  }
+
+  if (const auto type_it = schema.find("type"); type_it != schema.end()) {
+    if (!type_it->is_string()) {
+      return ws::unexpected_error(ConfigErrorCode::InvalidSchema, "'type' must be a string", where);
+    }
+    const auto& expected = type_it->get_ref<const std::string&>();
+    if (!is_known_schema_type(expected)) {
+      return ws::unexpected_error(ConfigErrorCode::InvalidSchema,
+                                  "unknown schema type '" + expected + "'", where);
+    }
+    if (!schema_type_matches(expected, doc)) {
+      return ws::unexpected_error(
+          ConfigErrorCode::TypeMismatch,
+          "expected " + expected + ", got " + std::string(schema_type_name(doc)), where);
+    }
+  }
+
+  if (const auto enum_it = schema.find("enum"); enum_it != schema.end()) {
+    if (!enum_it->is_array()) {
+      return ws::unexpected_error(ConfigErrorCode::InvalidSchema, "'enum' must be an array", where);
+    }
+    bool allowed = false;
+    for (const auto& option : *enum_it) {
+      if (option == doc) {
+        allowed = true;
+        break;
+      }
+    }
+    if (!allowed) {
+      return ws::unexpected_error(ConfigErrorCode::EnumViolation,
+                                  "value is not one of the permitted options", where);
+    }
+  }
+
+  if (doc.is_object()) {
+    if (const auto req_it = schema.find("required"); req_it != schema.end()) {
+      if (!req_it->is_array()) {
+        return ws::unexpected_error(ConfigErrorCode::InvalidSchema, "'required' must be an array",
+                                    where);
+      }
+      for (const auto& entry : *req_it) {
+        if (!entry.is_string()) {
+          return ws::unexpected_error(ConfigErrorCode::InvalidSchema,
+                                      "'required' entries must be strings", where);
+        }
+        const auto& req_name = entry.get_ref<const std::string&>();
+        if (!doc.contains(req_name)) {
+          return ws::unexpected_error(ConfigErrorCode::MissingRequired, "required field is missing",
+                                      join_field_path(where, req_name));
+        }
+      }
+    }
+
+    const auto props = schema.find("properties");
+    if (props != schema.end()) {
+      if (!props->is_object()) {
+        return ws::unexpected_error(ConfigErrorCode::InvalidSchema,
+                                    "'properties' must be an object", where);
+      }
+      if (auto defaults_res = apply_schema_defaults(doc, schema, where);
+          !defaults_res.has_value()) {
+        return defaults_res;
+      }
+    }
+
+    const auto additional = schema.find("additionalProperties");
+    if (additional != schema.end() && !additional->is_boolean() && !additional->is_object()) {
+      return ws::unexpected_error(ConfigErrorCode::InvalidSchema,
+                                  "'additionalProperties' must be a boolean or an object", where);
+    }
+
+    if (props != schema.end() || additional != schema.end()) {
+      for (auto it = doc.begin(); it != doc.end(); ++it) {
+        const std::string& name = it.key();
+        const std::string field = join_field_path(where, name);
+        if (props != schema.end()) {
+          if (const auto sub = props->find(name); sub != props->end()) {
+            if (auto sub_res = validate_schema_node(it.value(), *sub, field);
+                !sub_res.has_value()) {
+              return sub_res;
+            }
+            continue;
+          }
+        }
+        if (additional != schema.end()) {
+          if (additional->is_object()) {
+            if (auto add_res = validate_schema_node(it.value(), *additional, field);
+                !add_res.has_value()) {
+              return add_res;
+            }
+          } else if (additional->is_boolean() && !additional->get<bool>()) {
+            return ws::unexpected_error(ConfigErrorCode::UnknownKey,
+                                        "unknown field '" + field + "'", field);
+          }
+        }
+      }
+    }
+  }
+
+  if (doc.is_array()) {
+    if (const auto items = schema.find("items"); items != schema.end()) {
+      if (!items->is_object()) {
+        return ws::unexpected_error(ConfigErrorCode::InvalidSchema, "'items' must be a JSON object",
+                                    where);
+      }
+      for (std::size_t idx = 0; idx < doc.size(); ++idx) {
+        const std::string elem_path = where + "[" + std::to_string(idx) + "]";
+        if (auto elem_res = validate_schema_node(doc[idx], *items, elem_path);
+            !elem_res.has_value()) {
+          return elem_res;
+        }
+      }
     }
   }
 
@@ -757,6 +997,49 @@ ConfigResult<ReloadResult> reload_from_files(
     return std::unexpected(std::move(diff.error()));
   }
   return ReloadResult{.config = std::move(*next), .diff = std::move(*diff)};
+}
+
+ConfigResult<nlohmann::json> load_json(const std::filesystem::path& path) {
+  const std::string source = path.string();
+  auto raw = read_file_contents(path, source);
+  if (!raw.has_value()) {
+    return std::unexpected(std::move(raw.error()));
+  }
+  return parse_json_string(*raw, source, /*ignore_comments=*/true);
+}
+
+nlohmann::json deep_merge(const nlohmann::json& base, const nlohmann::json& override_doc) {
+  if (!base.is_object() || !override_doc.is_object()) {
+    return override_doc;
+  }
+  nlohmann::json merged = base;
+  for (const auto& [key, value] : override_doc.items()) {
+    if (auto it = merged.find(key); it != merged.end() && it->is_object() && value.is_object()) {
+      *it = deep_merge(*it, value);
+    } else {
+      merged[key] = value;
+    }
+  }
+  return merged;
+}
+
+ConfigResult<void> validate_json_schema(nlohmann::json& doc, const nlohmann::json& schema) {
+  try {
+    nlohmann::json working = doc;
+    auto res = validate_schema_node(working, schema, "");
+    if (!res.has_value()) {
+      return res;
+    }
+    doc = std::move(working);
+    return {};
+  } catch (const nlohmann::json::exception& ex) {
+    return ws::unexpected_error(ConfigErrorCode::InvalidSchema,
+                                std::string("JSON schema validation error: ") + ex.what(), "");
+  } catch (const std::exception& ex) {
+    return ws::unexpected_error(
+        ConfigErrorCode::InvalidSchema,
+        std::string("Unexpected error during schema validation: ") + ex.what(), "");
+  }
 }
 
 }  // namespace ws::core::config

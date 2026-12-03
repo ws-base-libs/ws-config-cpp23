@@ -17,6 +17,8 @@ enum class ConfigErrorCode : std::uint8_t {
   TypeMismatch,
   ValidationFailed,
   IoError,
+  MissingRequired,
+  EnumViolation,
 };
 
 using ConfigError = ws::Error<ConfigErrorCode>;
@@ -42,6 +44,10 @@ using ConfigResult = ws::Result<T, ConfigErrorCode>;
       return "ValidationFailed";
     case ConfigErrorCode::IoError:
       return "IoError";
+    case ConfigErrorCode::MissingRequired:
+      return "MissingRequired";
+    case ConfigErrorCode::EnumViolation:
+      return "EnumViolation";
   }
   return "Unknown";
 }

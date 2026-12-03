@@ -672,3 +672,387 @@ TEST_CASE("Hot-reload enforces Tier-3 whitelist and file reloads track diffs",
     CHECK(file_reload->diff.hot_updates[1].key == "logging.level");
   }
 }
+
+TEST_CASE("New v0.2.0 ConfigErrorCode entries format cleanly", "[config][error]") {
+  CHECK(ws::to_string(ConfigErrorCode::MissingRequired) == "MissingRequired");
+  CHECK(ws::to_string(ConfigErrorCode::EnumViolation) == "EnumViolation");
+
+  const ConfigError missing =
+      ws::make_error(ConfigErrorCode::MissingRequired, "required field is missing", "app.port");
+  CHECK(ws::format_config_error(missing) ==
+        "MissingRequired: required field is missing [app.port]");
+
+  const ConfigError enum_err =
+      ws::with_context(ws::make_error(ConfigErrorCode::EnumViolation,
+                                      "value is not one of the permitted options", "app.mode"),
+                       "file=settings.json");
+  CHECK(ws::format_config_error(enum_err) ==
+        "EnumViolation: value is not one of the permitted options [app.mode] | context: "
+        "file=settings.json");
+}
+
+TEST_CASE("load_json parses valid files and reports missing, I/O, and malformed JSON as values",
+          "[config][load_json]") {
+  ScopedTempDir tmp;
+
+  SECTION("valid JSON file with comments") {
+    const auto file = tmp.write_file("valid.json", R"json({
+      // line comment supported
+      "a": 1,
+      /* block comment supported */
+      "b": "two",
+      "nested": { "flag": true }
+    })json");
+
+    auto doc = ws::load_json(file);
+    REQUIRE(doc.has_value());
+    CHECK(doc->at("a") == 1);
+    CHECK(doc->at("b") == "two");
+    CHECK(doc->at("nested").at("flag") == true);
+
+    // Also accessible via ws::core::config::load_json.
+    auto qualified = ws::core::config::load_json(file);
+    REQUIRE(qualified.has_value());
+    CHECK(*qualified == *doc);
+  }
+
+  SECTION("missing file returns FileNotFound with exact path in source") {
+    const auto missing = tmp.path / "definitely-absent.json";
+    auto doc = ws::load_json(missing);
+    REQUIRE_FALSE(doc.has_value());
+    CHECK(doc.error().code == ConfigErrorCode::FileNotFound);
+    CHECK(error_source(doc.error()) == missing.string());
+    CHECK(error_message(doc.error()).find(missing.string()) != std::string_view::npos);
+  }
+
+  SECTION("directory path returns IoError with exact path in source") {
+    auto doc = ws::load_json(tmp.path);
+    REQUIRE_FALSE(doc.has_value());
+    CHECK(doc.error().code == ConfigErrorCode::IoError);
+    CHECK(error_source(doc.error()) == tmp.path.string());
+  }
+
+  SECTION("malformed JSON returns ParseError with exact path in source and parse detail") {
+    const auto broken = tmp.write_file("broken.json", R"({"a": )");
+    auto doc = ws::load_json(broken);
+    REQUIRE_FALSE(doc.has_value());
+    CHECK(doc.error().code == ConfigErrorCode::ParseError);
+    CHECK(error_source(doc.error()) == broken.string());
+    CHECK(error_message(doc.error()).find("parse") != std::string_view::npos);
+  }
+
+  SECTION("empty file returns ParseError") {
+    const auto empty_file = tmp.write_file("empty.json", "");
+    auto doc = ws::load_json(empty_file);
+    REQUIRE_FALSE(doc.has_value());
+    CHECK(doc.error().code == ConfigErrorCode::ParseError);
+    CHECK(error_source(doc.error()) == empty_file.string());
+  }
+}
+
+TEST_CASE("deep_merge recursively merges objects and replaces arrays, scalars, and mismatches",
+          "[config][deep_merge]") {
+  SECTION("nested objects merge recursively without mutating inputs") {
+    const nlohmann::json base = nlohmann::json::parse(R"json({
+      "a": 1,
+      "nested": { "x": 1, "y": 2, "deep": { "keep": true, "flip": false } }
+    })json");
+    const nlohmann::json override_doc = nlohmann::json::parse(R"json({
+      "a": 9,
+      "nested": { "y": 20, "z": 30, "deep": { "flip": true } }
+    })json");
+    const std::string base_before = base.dump();
+    const std::string override_before = override_doc.dump();
+
+    const nlohmann::json merged = ws::deep_merge(base, override_doc);
+    CHECK(merged.at("a") == 9);
+    CHECK(merged.at("nested").at("x") == 1);
+    CHECK(merged.at("nested").at("y") == 20);
+    CHECK(merged.at("nested").at("z") == 30);
+    CHECK(merged.at("nested").at("deep").at("keep") == true);
+    CHECK(merged.at("nested").at("deep").at("flip") == true);
+
+    // Non-destructive inputs.
+    CHECK(base.dump() == base_before);
+    CHECK(override_doc.dump() == override_before);
+  }
+
+  SECTION("arrays and mismatched types are replaced outright by override_doc") {
+    const nlohmann::json base = nlohmann::json::parse(R"json({
+      "list": [1, 2, 3],
+      "obj_to_scalar": { "k": 1 },
+      "scalar_to_obj": 42
+    })json");
+    const nlohmann::json override_doc = nlohmann::json::parse(R"json({
+      "list": [9],
+      "obj_to_scalar": "flat",
+      "scalar_to_obj": { "m": 2 }
+    })json");
+
+    const nlohmann::json merged = ws::core::config::deep_merge(base, override_doc);
+    CHECK(merged.at("list") == nlohmann::json::array({9}));
+    CHECK(merged.at("obj_to_scalar") == "flat");
+    CHECK(merged.at("scalar_to_obj") == nlohmann::json::object({{"m", 2}}));
+
+    // Non-object root override replaces base outright.
+    CHECK(ws::deep_merge(nlohmann::json::object({{"a", 1}}), nlohmann::json::array({1, 2})) ==
+          nlohmann::json::array({1, 2}));
+    CHECK(ws::deep_merge(nlohmann::json(10), nlohmann::json(20)) == 20);
+  }
+
+  SECTION("chained deep_merge composes multiple layers with rightmost winning") {
+    const nlohmann::json tier0 =
+        nlohmann::json::parse(R"({"port": 8080, "log_level": "info", "threads": 4})");
+    const nlohmann::json tier1 = nlohmann::json::parse(R"({"log_level": "debug", "threads": 8})");
+    const nlohmann::json tier2 = nlohmann::json::parse(R"({"port": 9090})");
+
+    const nlohmann::json effective = ws::deep_merge(ws::deep_merge(tier0, tier1), tier2);
+    CHECK(effective.at("port") == 9090);
+    CHECK(effective.at("log_level") == "debug");
+    CHECK(effective.at("threads") == 8);
+  }
+}
+
+TEST_CASE("validate_json_schema validates types, required fields, defaults, enums, and extras",
+          "[config][json_schema]") {
+  const nlohmann::json schema = nlohmann::json::parse(R"json({
+    "type": "object",
+    "required": ["data_dir"],
+    "additionalProperties": false,
+    "properties": {
+      "data_dir": { "type": "string", "default": "/var/lib/app" },
+      "port": { "type": "integer", "enum": [8080, 9090], "default": 8080 },
+      "ratio": { "type": "number", "default": 0.75 },
+      "enabled": { "type": "boolean", "default": true },
+      "marker": { "type": "null" },
+      "log_level": { "type": "string", "default": "info" },
+      "tags": {
+        "type": "array",
+        "items": { "type": "string" }
+      },
+      "app": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "object",
+            "properties": {
+              "depth": { "type": "integer", "default": 3 },
+              "port": { "type": "integer" }
+            }
+          }
+        }
+      },
+      "optional_empty_group": {
+        "type": "object",
+        "properties": {
+          "note": { "type": "string" }
+        }
+      }
+    }
+  })json");
+
+  SECTION("accepts well-formed document covering all JSON types") {
+    nlohmann::json doc = nlohmann::json::parse(R"json({
+      "data_dir": "/data",
+      "port": 9090,
+      "ratio": 2,
+      "enabled": false,
+      "marker": null,
+      "tags": ["alpha", "beta"],
+      "app": { "server": { "port": 443 } }
+    })json");
+
+    auto res = ws::validate_json_schema(doc, schema);
+    REQUIRE(res.has_value());
+    CHECK(doc.at("port") == 9090);
+    CHECK(doc.at("ratio") == 2);
+    CHECK(doc.at("enabled") == false);
+    CHECK(doc.at("log_level") == "info");
+    CHECK(doc.at("app").at("server").at("depth") == 3);
+    // Optional group with no declared defaults is not invented.
+    CHECK_FALSE(doc.contains("optional_empty_group"));
+  }
+
+  SECTION("applies top-level and deeply nested defaults in-place") {
+    nlohmann::json doc = nlohmann::json::parse(R"({"data_dir": "/data"})");
+    auto res = ws::core::config::validate_json_schema(doc, schema);
+    REQUIRE(res.has_value());
+
+    CHECK(doc.at("port") == 8080);
+    CHECK(doc.at("ratio") == Catch::Approx(0.75));
+    CHECK(doc.at("enabled") == true);
+    CHECK(doc.at("log_level") == "info");
+    REQUIRE(doc.contains("app"));
+    REQUIRE(doc.at("app").contains("server"));
+    CHECK(doc.at("app").at("server").at("depth") == 3);
+    CHECK_FALSE(doc.contains("optional_empty_group"));
+  }
+
+  SECTION("reports nested and top-level type mismatches with dotted field paths") {
+    nlohmann::json nested_bad =
+        nlohmann::json::parse(R"({"data_dir": "/data", "app": {"server": {"port": "not-int"}}})");
+    const nlohmann::json snapshot = nested_bad;
+    auto res = ws::validate_json_schema(nested_bad, schema);
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == ConfigErrorCode::TypeMismatch);
+    CHECK(error_source(res.error()) == "app.server.port");
+    CHECK(error_message(res.error()).find("expected integer") != std::string_view::npos);
+    // Input document stays unmodified on failure.
+    CHECK(nested_bad == snapshot);
+
+    nlohmann::json top_bad = nlohmann::json::parse(R"({"data_dir": 42})");
+    auto top_res = ws::validate_json_schema(top_bad, schema);
+    REQUIRE_FALSE(top_res.has_value());
+    CHECK(top_res.error().code == ConfigErrorCode::TypeMismatch);
+    CHECK(error_source(top_res.error()) == "data_dir");
+
+    nlohmann::json float_for_int = nlohmann::json::parse(R"({"data_dir": "/d", "port": 8080.5})");
+    auto float_res = ws::validate_json_schema(float_for_int, schema);
+    REQUIRE_FALSE(float_res.has_value());
+    CHECK(float_res.error().code == ConfigErrorCode::TypeMismatch);
+    CHECK(error_source(float_res.error()) == "port");
+
+    nlohmann::json bool_for_number = nlohmann::json::parse(R"({"data_dir": "/d", "ratio": true})");
+    auto bool_res = ws::validate_json_schema(bool_for_number, schema);
+    REQUIRE_FALSE(bool_res.has_value());
+    CHECK(bool_res.error().code == ConfigErrorCode::TypeMismatch);
+    CHECK(error_source(bool_res.error()) == "ratio");
+  }
+
+  SECTION("reports missing required fields with dotted path even when default is declared") {
+    nlohmann::json doc = nlohmann::json::parse(R"({"port": 8080})");
+    auto res = ws::validate_json_schema(doc, schema);
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == ConfigErrorCode::MissingRequired);
+    CHECK(error_source(res.error()) == "data_dir");
+
+    const nlohmann::json nested_req_schema = nlohmann::json::parse(R"json({
+      "type": "object",
+      "properties": {
+        "app": {
+          "type": "object",
+          "required": ["host"],
+          "properties": { "host": { "type": "string" } }
+        }
+      }
+    })json");
+    nlohmann::json nested_doc = nlohmann::json::parse(R"({"app": {}})");
+    auto nested_res = ws::validate_json_schema(nested_doc, nested_req_schema);
+    REQUIRE_FALSE(nested_res.has_value());
+    CHECK(nested_res.error().code == ConfigErrorCode::MissingRequired);
+    CHECK(error_source(nested_res.error()) == "app.host");
+  }
+
+  SECTION("reports enum violations with exact field path") {
+    nlohmann::json doc = nlohmann::json::parse(R"({"data_dir": "/data", "port": 1234})");
+    auto res = ws::validate_json_schema(doc, schema);
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == ConfigErrorCode::EnumViolation);
+    CHECK(error_source(res.error()) == "port");
+  }
+
+  SECTION("rejects unknown fields when additionalProperties is false") {
+    nlohmann::json doc = nlohmann::json::parse(R"({"data_dir": "/data", "nonsense": true})");
+    auto res = ws::validate_json_schema(doc, schema);
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == ConfigErrorCode::UnknownKey);
+    CHECK(error_source(res.error()) == "nonsense");
+
+    // Works even when properties is omitted.
+    const nlohmann::json strict_empty =
+        nlohmann::json::parse(R"({"type": "object", "additionalProperties": false})");
+    nlohmann::json extra_doc = nlohmann::json::parse(R"({"unexpected": 1})");
+    auto empty_res = ws::validate_json_schema(extra_doc, strict_empty);
+    REQUIRE_FALSE(empty_res.has_value());
+    CHECK(empty_res.error().code == ConfigErrorCode::UnknownKey);
+    CHECK(error_source(empty_res.error()) == "unexpected");
+  }
+
+  SECTION("validates extra fields against additionalProperties subschema") {
+    const nlohmann::json map_schema = nlohmann::json::parse(R"json({
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["endpoint"],
+        "properties": {
+          "endpoint": { "type": "string" },
+          "retries": { "type": "integer", "default": 3 }
+        }
+      }
+    })json");
+
+    nlohmann::json ok_doc = nlohmann::json::parse(R"({"primary": {"endpoint": "https://a"}})");
+    auto ok_res = ws::validate_json_schema(ok_doc, map_schema);
+    REQUIRE(ok_res.has_value());
+    CHECK(ok_doc.at("primary").at("retries") == 3);
+
+    nlohmann::json bad_doc = nlohmann::json::parse(R"({"backup": {"endpoint": 404}})");
+    auto bad_res = ws::validate_json_schema(bad_doc, map_schema);
+    REQUIRE_FALSE(bad_res.has_value());
+    CHECK(bad_res.error().code == ConfigErrorCode::TypeMismatch);
+    CHECK(error_source(bad_res.error()) == "backup.endpoint");
+  }
+
+  SECTION("validates array elements against items subschema") {
+    nlohmann::json bad_arr = nlohmann::json::parse(R"({"data_dir": "/d", "tags": ["ok", 99]})");
+    auto res = ws::validate_json_schema(bad_arr, schema);
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == ConfigErrorCode::TypeMismatch);
+    CHECK(error_source(res.error()) == "tags[1]");
+
+    const nlohmann::json obj_array_schema = nlohmann::json::parse(R"json({
+      "type": "object",
+      "properties": {
+        "servers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["host"],
+            "properties": {
+              "host": { "type": "string" },
+              "port": { "type": "integer", "default": 80 }
+            }
+          }
+        }
+      }
+    })json");
+
+    nlohmann::json servers_doc = nlohmann::json::parse(R"({"servers": [{"host": "a.local"}]})");
+    REQUIRE(ws::validate_json_schema(servers_doc, obj_array_schema).has_value());
+    CHECK(servers_doc.at("servers").at(0).at("port") == 80);
+
+    nlohmann::json bad_servers =
+        nlohmann::json::parse(R"({"servers": [{"host": "a.local"}, {"host": "b", "port": "x"}]})");
+    auto bad_srv_res = ws::validate_json_schema(bad_servers, obj_array_schema);
+    REQUIRE_FALSE(bad_srv_res.has_value());
+    CHECK(bad_srv_res.error().code == ConfigErrorCode::TypeMismatch);
+    CHECK(error_source(bad_srv_res.error()) == "servers[1].port");
+  }
+}
+
+TEST_CASE("validate_json_schema rejects malformed schemas with InvalidSchema without throwing",
+          "[config][json_schema][invalid]") {
+  nlohmann::json doc = nlohmann::json::parse(R"({"a": 1, "arr": [1]})");
+
+  const std::vector<nlohmann::json> malformed_schemas = {
+      nlohmann::json(42),
+      nlohmann::json::parse(R"({"type": 123})"),
+      nlohmann::json::parse(R"({"type": "not_a_json_type"})"),
+      nlohmann::json::parse(R"({"enum": "not_an_array"})"),
+      nlohmann::json::parse(R"({"required": "not_an_array"})"),
+      nlohmann::json::parse(R"({"required": [123]})"),
+      nlohmann::json::parse(R"({"properties": []})"),
+      nlohmann::json::parse(R"({"properties": {"a": "not_a_schema"}})"),
+      nlohmann::json::parse(R"({"additionalProperties": "invalid"})"),
+      nlohmann::json::parse(R"({"properties": {"arr": {"type": "array", "items": 123}}})"),
+  };
+
+  for (const auto& bad_schema : malformed_schemas) {
+    nlohmann::json copy = doc;
+    auto res = ws::validate_json_schema(copy, bad_schema);
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == ConfigErrorCode::InvalidSchema);
+    CHECK_FALSE(error_message(res.error()).empty());
+    CHECK(copy == doc);
+  }
+}

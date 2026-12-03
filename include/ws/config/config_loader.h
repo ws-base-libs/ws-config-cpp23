@@ -204,6 +204,16 @@ struct ReloadResult {
     const std::optional<std::filesystem::path>& system_path = std::nullopt,
     const std::optional<std::filesystem::path>& user_path = std::nullopt);
 
+// Low-level exception-free JSON file loading, recursive tree merging, and declarative
+// JSON-Schema-vocabulary validation.
+[[nodiscard]] ConfigResult<nlohmann::json> load_json(const std::filesystem::path& path);
+
+[[nodiscard]] nlohmann::json deep_merge(const nlohmann::json& base,
+                                        const nlohmann::json& override_doc);
+
+[[nodiscard]] ConfigResult<void> validate_json_schema(nlohmann::json& doc,
+                                                      const nlohmann::json& schema);
+
 }  // namespace ws::core::config
 
 namespace ws {
@@ -212,6 +222,7 @@ using core::config::Config;
 using core::config::ConfigDiff;
 using core::config::ConfigSchema;
 using core::config::ConfigTier;
+using core::config::deep_merge;
 using core::config::diff_configs;
 using core::config::FieldChange;
 using core::config::FieldSpec;
@@ -219,12 +230,14 @@ using core::config::FieldValidator;
 using core::config::load_from_files;
 using core::config::load_from_json;
 using core::config::load_from_strings;
+using core::config::load_json;
 using core::config::make_validator;
 using core::config::reload_from_files;
 using core::config::reload_from_json;
 using core::config::reload_from_strings;
 using core::config::ReloadResult;
 using core::config::to_string;
+using core::config::validate_json_schema;
 using core::config::ValueType;
 
 }  // namespace ws

@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(ws-config-cpp23
-  VERSION 0.1.0
-  DESCRIPTION "Domain-free C++23 three-tier configuration loader, whitelist validator, and hot-reload differ"
+  VERSION 0.2.0
+  DESCRIPTION "Domain-free C++23 JSON config primitives, three-tier configuration loader, schema/whitelist validator, and hot-reload differ"
   LANGUAGES CXX
 )
 
